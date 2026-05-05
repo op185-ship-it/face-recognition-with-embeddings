@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*.pyd
+.Python
+
+# Virtualenvs
+venv/
+.venv/
+env/
+.env/
+
+# Runtime / generated data
+uploads/
+# embeddings/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
+
+# Logs
+*.log
+

@@ -1,0 +1,18 @@
+# ── Core ML ───────────────────────────────────────────────────────────────────
+deepface==0.0.93
+
+# ── TensorFlow (CPU) — use tensorflow-cpu, NOT tensorflow, on Linux ──────────
+tensorflow-cpu           # no pinned version; pip picks latest compatible build
+
+# ── Numerical ─────────────────────────────────────────────────────────────────
+numpy==1.26.4
+opencv-python-headless==4.10.0.84
+
+# ── Web framework ─────────────────────────────────────────────────────────────
+flask==3.0.3
+requests==2.32.3
+
+# ── Utilities ─────────────────────────────────────────────────────────────────
+Pillow==10.4.0
+tqdm==4.66.4
+gdown==5.2.0
