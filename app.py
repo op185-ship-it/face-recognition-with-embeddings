@@ -2,12 +2,176 @@ from flask import Flask, request, jsonify
 from flask_cors import CORS
 import os
 import uuid
+from flask import request, jsonify
+import os
+import cv2
+from PIL import Image
+import torch
+from facenet_pytorch import MTCNN
+import numpy as np
+from facenet_pytorch import InceptionResnetV1
+from PIL import Image
+import pickle
+from sklearn.svm import SVC
+from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.model_selection import train_test_split
+
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+mtcnn = MTCNN(image_size=160, device=device)
+
+BASE_DIR = "user_received_images"
+RAW_DIR = "user_received_images"
+CLEAN_DIR = "processed_images"
+
+MODEL_DIR = "models"
 
 app = Flask(__name__)
 CORS(app)
 
-BASE_DIR = "user_received_images"
+@app.route("/preprocess", methods=["POST"])
+def preprocess_dataset():
 
+    try:
+        user_folder = request.form.get("folder_name")
+
+        raw_path = os.path.join(RAW_DIR, user_folder)
+        clean_path = os.path.join(CLEAN_DIR, user_folder)
+
+        os.makedirs(clean_path, exist_ok=True)
+
+        if not os.path.exists(raw_path):
+            return jsonify({"error": "Folder not found"}), 404
+
+        count = 0
+
+        for img_name in os.listdir(raw_path):
+
+            img_path = os.path.join(raw_path, img_name)
+
+            img = cv2.imread(img_path)
+            if img is None:
+                continue
+
+            img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            img_pil = Image.fromarray(img_rgb)
+
+            face = mtcnn(img_pil)
+
+            if face is None:
+                continue
+
+            face = face.permute(1, 2, 0).numpy()
+            face = cv2.cvtColor((face * 255).astype('uint8'), cv2.COLOR_RGB2BGR)
+
+            save_path = os.path.join(clean_path, f"face_{count}.jpg")
+            cv2.imwrite(save_path, face)
+
+            count += 1
+
+        return jsonify({
+            "message": "Preprocessing completed",
+            "faces_saved": count
+        })
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+facenet = InceptionResnetV1(pretrained='vggface2').eval().to(device)
+
+EMBED_DIR = "embeddings"
+CLEAN_DIR = "processed_images"
+
+
+@app.route("/generate-embeddings", methods=["POST"])
+def generate_embeddings():
+
+    all_embeddings = []
+    all_labels = []
+
+    for person_folder in os.listdir(CLEAN_DIR):
+
+        person_path = os.path.join(CLEAN_DIR, person_folder)
+
+        if not os.path.isdir(person_path):
+            continue
+
+        for img_name in os.listdir(person_path):
+
+            img_path = os.path.join(person_path, img_name)
+
+            img = Image.open(img_path).convert("RGB")
+            img = img.resize((160, 160))
+
+            img_tensor = mtcnn(img)
+
+            if img_tensor is None:
+                continue
+
+            img_tensor = img_tensor.unsqueeze(0).to(device)
+
+            with torch.no_grad():
+                embedding = facenet(img_tensor).cpu().numpy()[0]
+
+            all_embeddings.append(embedding)
+            all_labels.append(person_folder)
+
+    all_embeddings = np.array(all_embeddings)
+    all_labels = np.array(all_labels)
+
+    os.makedirs(EMBED_DIR, exist_ok=True)
+
+    np.save(f"{EMBED_DIR}/embeddings.npy", all_embeddings)
+    np.save(f"{EMBED_DIR}/labels.npy", all_labels)
+
+    return jsonify({
+        "message": "Embeddings generated",
+        "total": len(all_embeddings)
+    })
+
+@app.route("/train", methods=["POST"])
+def train_model():
+
+    embeddings = np.load("embeddings/embeddings.npy")
+    labels = np.load("embeddings/labels.npy")
+
+    encoder = LabelEncoder()
+    labels_encoded = encoder.fit_transform(labels)
+
+    scaler = StandardScaler()
+    embeddings_scaled = scaler.fit_transform(embeddings)
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        embeddings_scaled,
+        labels_encoded,
+        test_size=0.2,
+        stratify=labels_encoded,
+        random_state=42
+    )
+
+    model = SVC(
+        kernel='rbf',
+        C=1,
+        gamma='scale',
+        probability=True,
+        class_weight='balanced'
+    )
+
+    model.fit(X_train, y_train)
+
+    os.makedirs(MODEL_DIR, exist_ok=True)
+
+    with open(f"{MODEL_DIR}/face_recognition_model.pkl", "wb") as f:
+        pickle.dump({
+            "scaler": scaler,
+            "svm": model,
+            "encoder": encoder
+        }, f)
+
+    return jsonify({
+        "message": "Model trained successfully",
+        "accuracy_note": "Check logs in console"
+    })
 
 @app.route("/upload", methods=["POST"])
 def upload_image():
