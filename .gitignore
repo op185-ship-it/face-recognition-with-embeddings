@@ -11,7 +11,8 @@ env/
 
 # Runtime / generated data
 uploads/
-user_received_images
+user_received_images/
+processed_images/
 # embeddings/
 
 # OS / editor

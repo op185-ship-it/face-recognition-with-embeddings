@@ -30,48 +30,57 @@ app = Flask(__name__)
 CORS(app)
 
 @app.route("/preprocess", methods=["POST"])
-def preprocess_dataset():
+def preprocess_all_folders():
 
     try:
-        user_folder = request.form.get("folder_name")
+        total_folders = 0
+        total_faces = 0
 
-        raw_path = os.path.join(RAW_DIR, user_folder)
-        clean_path = os.path.join(CLEAN_DIR, user_folder)
+        # Loop through ALL users
+        for folder_name in os.listdir(RAW_DIR):
 
-        os.makedirs(clean_path, exist_ok=True)
+            raw_path = os.path.join(RAW_DIR, folder_name)
 
-        if not os.path.exists(raw_path):
-            return jsonify({"error": "Folder not found"}), 404
-
-        count = 0
-
-        for img_name in os.listdir(raw_path):
-
-            img_path = os.path.join(raw_path, img_name)
-
-            img = cv2.imread(img_path)
-            if img is None:
+            if not os.path.isdir(raw_path):
                 continue
 
-            img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-            img_pil = Image.fromarray(img_rgb)
+            total_folders += 1
 
-            face = mtcnn(img_pil)
+            clean_path = os.path.join(CLEAN_DIR, folder_name)
+            os.makedirs(clean_path, exist_ok=True)
 
-            if face is None:
-                continue
+            face_count = 0
 
-            face = face.permute(1, 2, 0).numpy()
-            face = cv2.cvtColor((face * 255).astype('uint8'), cv2.COLOR_RGB2BGR)
+            for img_name in os.listdir(raw_path):
 
-            save_path = os.path.join(clean_path, f"face_{count}.jpg")
-            cv2.imwrite(save_path, face)
+                img_path = os.path.join(raw_path, img_name)
 
-            count += 1
+                img = cv2.imread(img_path)
+                if img is None:
+                    continue
+
+                img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                img_pil = Image.fromarray(img_rgb)
+
+                face = mtcnn(img_pil)
+
+                if face is None:
+                    continue
+
+                # Convert tensor → image
+                face = face.permute(1, 2, 0).cpu().numpy()
+                face = (face * 255).astype("uint8")
+
+                save_path = os.path.join(clean_path, f"face_{face_count}.jpg")
+                cv2.imwrite(save_path, cv2.cvtColor(face, cv2.COLOR_RGB2BGR))
+
+                face_count += 1
+                total_faces += 1
 
         return jsonify({
-            "message": "Preprocessing completed",
-            "faces_saved": count
+            "message": "Preprocessing completed for ALL folders",
+            "folders_processed": total_folders,
+            "total_faces_saved": total_faces
         })
 
     except Exception as e:
