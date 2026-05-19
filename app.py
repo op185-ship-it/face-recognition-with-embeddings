@@ -69,14 +69,18 @@ def preprocess_all_folders():
 
                 # Convert tensor → image
                 face = face.permute(1, 2, 0).cpu().numpy()
+
+                face = np.clip(face, 0, 1)
                 face = (face * 255).astype("uint8")
 
+                # ✅ FIX: convert RGB → BGR before saving
+                face = cv2.cvtColor(face, cv2.COLOR_RGB2BGR)
+
                 save_path = os.path.join(clean_path, f"face_{face_count}.jpg")
-                cv2.imwrite(save_path, cv2.cvtColor(face, cv2.COLOR_RGB2BGR))
+                cv2.imwrite(save_path, face)
 
                 face_count += 1
                 total_faces += 1
-
         return jsonify({
             "message": "Preprocessing completed for ALL folders",
             "folders_processed": total_folders,
