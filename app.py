@@ -348,6 +348,144 @@ def recognize():
         "results": results
     })
 
+# in a sigle api for training and generating embeddings
+
+@app.route("/train-model", methods=["POST"])
+def train_model():
+
+    all_embeddings = []
+    all_labels = []
+
+    total_faces = 0
+
+    # -----------------------------
+    # STEP 1: LOOP IMAGES + EMBEDDINGS
+    # -----------------------------
+    for person_folder in os.listdir(BASE_DIR):
+
+        person_path = os.path.join(BASE_DIR, person_folder)
+
+        if not os.path.isdir(person_path):
+            continue
+
+        print(f"Processing: {person_folder}")
+
+        for img_name in os.listdir(person_path):
+
+            img_path = os.path.join(person_path, img_name)
+
+            img = cv2.imread(img_path)
+
+            if img is None:
+                continue
+
+            img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+            boxes, _ = mtcnn.detect(img_rgb)
+
+            if boxes is None:
+                continue
+
+            for box in boxes:
+
+                x1, y1, x2, y2 = map(int, box)
+
+                h, w, _ = img.shape
+
+                x1 = max(0, x1)
+                y1 = max(0, y1)
+                x2 = min(w, x2)
+                y2 = min(h, y2)
+
+                face = img_rgb[y1:y2, x1:x2]
+
+                if face.size == 0:
+                    continue
+
+                face_pil = Image.fromarray(face)
+
+                face_tensor = mtcnn(face_pil)
+
+                if face_tensor is None:
+                    continue
+
+                face_tensor = face_tensor.unsqueeze(0).to(device)
+
+                with torch.no_grad():
+                    embedding = facenet(face_tensor).cpu().numpy()[0]
+
+                all_embeddings.append(embedding)
+                all_labels.append(person_folder)
+
+                total_faces += 1
+
+    # -----------------------------
+    # VALIDATION CHECK
+    # -----------------------------
+    if len(all_embeddings) == 0:
+        return jsonify({
+            "error": "No faces found for training"
+        }), 400
+
+    all_embeddings = np.array(all_embeddings)
+    all_labels = np.array(all_labels)
+
+    # -----------------------------
+    # STEP 2: ENCODING
+    # -----------------------------
+    encoder = LabelEncoder()
+    labels_encoded = encoder.fit_transform(all_labels)
+
+    scaler = StandardScaler()
+    embeddings_scaled = scaler.fit_transform(all_embeddings)
+
+    # -----------------------------
+    # STEP 3: TRAIN TEST SPLIT
+    # -----------------------------
+    X_train, X_test, y_train, y_test = train_test_split(
+        embeddings_scaled,
+        labels_encoded,
+        test_size=0.2,
+        random_state=42,
+        stratify=labels_encoded
+    )
+
+    # -----------------------------
+    # STEP 4: TRAIN SVM
+    # -----------------------------
+    model = SVC(
+        kernel='rbf',
+        C=10,
+        gamma='scale',
+        probability=True
+    )
+
+    model.fit(X_train, y_train)
+
+    # -----------------------------
+    # STEP 5: SAVE MODEL
+    # -----------------------------
+    os.makedirs(MODEL_DIR, exist_ok=True)
+
+    model_path = f"{MODEL_DIR}/face_recognition_model.pkl"
+
+    with open(model_path, "wb") as f:
+        pickle.dump({
+            "svm": model,
+            "scaler": scaler,
+            "encoder": encoder
+        }, f)
+
+    # -----------------------------
+    # RESPONSE
+    # -----------------------------
+    return jsonify({
+        "message": "Training completed successfully",
+        "total_faces_used": total_faces,
+        "model_path": model_path
+    })
+
+
 
 # ---------------------------------------------------
 # RUN
