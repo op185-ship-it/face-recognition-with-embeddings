@@ -7,6 +7,7 @@ import numpy as np
 import torch
 import pickle
 import base64
+import requests
 
 from PIL import Image
 from facenet_pytorch import MTCNN, InceptionResnetV1
@@ -41,6 +42,9 @@ MODEL_DIR = "models"
 os.makedirs(BASE_DIR, exist_ok=True)
 os.makedirs(EMBED_DIR, exist_ok=True)
 os.makedirs(MODEL_DIR, exist_ok=True)
+
+SPRING_BOOT_URL = os.getenv("SPRING_BOOT_URL", "http://localhost:8080").rstrip("/")
+SPRING_MARK_PATH = os.getenv("SPRING_MARK_PATH", "/api/attendance/flask/attendance")
 
 # ---------------------------------------------------
 # UPLOAD API
@@ -232,6 +236,131 @@ def encode_image(img):
 
     return base64.b64encode(buffer).decode("utf-8")
 
+def _label_to_roll_number(label: str):
+    if not label or label == "Unknown":
+        return None
+    # label format from /upload: "{username}_{classroom}_{roll_number}_{department}_{user_id}"
+    parts = label.split("_")
+    if len(parts) < 5:
+        return None
+    roll_part = parts[-3]
+    try:
+        return int(roll_part)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------
+# GROUP PHOTO PROCESSING (CALLBACK TO SPRING)
+# ---------------------------------------------------
+@app.route("/process-attendance", methods=["POST"])
+def process_attendance():
+
+    session_id = request.form.get("sessionId")
+    group_photo = request.files.get("groupPhoto")
+
+    if not session_id:
+        return jsonify({"error": "sessionId is required"}), 400
+
+    if group_photo is None:
+        return jsonify({"error": "groupPhoto is required"}), 400
+
+    try:
+        img_bytes = np.frombuffer(group_photo.read(), np.uint8)
+        img = cv2.imdecode(img_bytes, cv2.IMREAD_COLOR)
+        if img is None:
+            return jsonify({"error": "Invalid image"}), 400
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    with open(f"{MODEL_DIR}/face_recognition_model.pkl", "rb") as f:
+        saved = pickle.load(f)
+
+    model = saved["svm"]
+    scaler = saved["scaler"]
+    encoder = saved["encoder"]
+
+    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    boxes, _ = mtcnn.detect(img_rgb)
+
+    detected_people = []
+
+    if boxes is not None:
+        h, w, _ = img.shape
+        for box in boxes:
+            x1, y1, x2, y2 = map(int, box)
+
+            x1 = max(0, x1)
+            y1 = max(0, y1)
+            x2 = min(w, x2)
+            y2 = min(h, y2)
+
+            face = img_rgb[y1:y2, x1:x2]
+            if face.size == 0:
+                continue
+
+            face_pil = Image.fromarray(face)
+            face_tensor = mtcnn(face_pil)
+            if face_tensor is None:
+                continue
+
+            face_tensor = face_tensor.unsqueeze(0).to(device)
+            with torch.no_grad():
+                embedding = facenet(face_tensor)
+
+            embedding = embedding.cpu().numpy()[0]
+            embedding_scaled = scaler.transform(embedding.reshape(1, -1))
+
+            probabilities = model.predict_proba(embedding_scaled)
+            confidence = float(np.max(probabilities))
+
+            prediction = model.predict(embedding_scaled)
+            name = encoder.inverse_transform(prediction)[0]
+
+            if confidence < 0.65:
+                name = "Unknown"
+
+            detected_people.append(name)
+
+    unique_detected = sorted(list(set([p for p in detected_people if p and p != "Unknown"])))
+    present_roll_numbers = []
+    for label in unique_detected:
+        roll = _label_to_roll_number(label)
+        if roll is not None:
+            present_roll_numbers.append(roll)
+
+    # callback to Spring Boot to mark attendance
+    spring_payload = {
+        "sessionId": session_id,
+        "presentRollNumbers": present_roll_numbers
+    }
+
+    spring_response_status = None
+    spring_response_body = None
+
+    try:
+        resp = requests.post(
+            SPRING_BOOT_URL + SPRING_MARK_PATH,
+            json=spring_payload,
+            timeout=30
+        )
+        spring_response_status = resp.status_code
+        try:
+            spring_response_body = resp.json()
+        except Exception:
+            spring_response_body = resp.text
+    except Exception as e:
+        spring_response_status = 0
+        spring_response_body = {"error": str(e)}
+
+    return jsonify({
+        "sessionId": session_id,
+        "presentLabels": unique_detected,
+        "presentRollNumbers": present_roll_numbers,
+        "springStatus": spring_response_status,
+        "springResponse": spring_response_body
+    })
+
 
 # ---------------------------------------------------
 # RECOGNITION API
@@ -343,24 +472,28 @@ def recognize():
             "image": encode_image(img)
         })
 
+    all_present = set()
+
+    for r in results:
+        all_present.update(r["present"])
+
     return jsonify({
-        "count": len(results),
-        "results": results
-    })
+    "count": len(results),
+    "presentStudents": list(all_present),
+    "results": results
+})
 
 # in a sigle api for training and generating embeddings
 
 @app.route("/train-model", methods=["POST"])
-def train_model():
+def train_model_emb_svm():
 
     all_embeddings = []
     all_labels = []
 
     total_faces = 0
 
-    # -----------------------------
-    # STEP 1: LOOP IMAGES + EMBEDDINGS
-    # -----------------------------
+    
     for person_folder in os.listdir(BASE_DIR):
 
         person_path = os.path.join(BASE_DIR, person_folder)
