@@ -9,6 +9,19 @@ import pickle
 import base64
 import requests
 
+import matplotlib.pyplot as plt
+import pandas as pd
+
+from sklearn.metrics import (
+    accuracy_score,
+    confusion_matrix,
+    classification_report,
+    ConfusionMatrixDisplay,
+    precision_recall_fscore_support
+)
+
+from sklearn.decomposition import PCA
+
 from PIL import Image
 from facenet_pytorch import MTCNN, InceptionResnetV1
 
@@ -45,6 +58,10 @@ os.makedirs(MODEL_DIR, exist_ok=True)
 
 SPRING_BOOT_URL = os.getenv("SPRING_BOOT_URL", "http://localhost:8080").rstrip("/")
 SPRING_MARK_PATH = os.getenv("SPRING_MARK_PATH", "/api/attendance/flask/attendance")
+
+PLOTS_DIR = "plots"
+
+os.makedirs(PLOTS_DIR, exist_ok=True)
 
 # ---------------------------------------------------
 # UPLOAD API
@@ -619,6 +636,489 @@ def train_model_emb_svm():
     })
 
 
+# ---------------------------------------------------
+# FACE PREPROCESS FUNCTION
+# ---------------------------------------------------
+
+def preprocess_face(face, device):
+
+    try:
+
+        # resize to FaceNet input size
+        face = cv2.resize(face, (160, 160))
+
+        # normalize
+        face = face.astype(np.float32) / 255.0
+
+        # HWC -> CHW
+        face_tensor = torch.tensor(face).permute(2, 0, 1)
+
+        # FaceNet normalization
+        face_tensor = (face_tensor - 0.5) / 0.5
+
+        # add batch dimension
+        face_tensor = face_tensor.unsqueeze(0).to(device)
+
+        return face_tensor
+
+    except Exception as e:
+
+        print("Face preprocess error:", e)
+
+        return None
+
+
+# ---------------------------------------------------
+# TRAIN + ANALYSIS API
+# ---------------------------------------------------
+
+@app.route("/train-model-analysis", methods=["POST"])
+def train_model_analysis():
+
+    try:
+
+        all_embeddings = []
+        all_labels = []
+
+        total_faces = 0
+
+        # ---------------------------------------------------
+        # STEP 1 : GENERATE EMBEDDINGS
+        # ---------------------------------------------------
+        for person_folder in os.listdir(BASE_DIR):
+
+            person_path = os.path.join(BASE_DIR, person_folder)
+
+            if not os.path.isdir(person_path):
+                continue
+
+            print(f"Processing: {person_folder}")
+
+            for img_name in os.listdir(person_path):
+
+                img_path = os.path.join(person_path, img_name)
+
+                img = cv2.imread(img_path)
+
+                if img is None:
+                    print(f"Could not read image: {img_path}")
+                    continue
+
+                try:
+
+                    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+                except Exception as e:
+
+                    print("Color conversion failed:", e)
+
+                    continue
+
+                # ---------------------------------------------------
+                # FACE DETECTION
+                # ---------------------------------------------------
+                try:
+
+                    boxes, _ = mtcnn.detect(img_rgb)
+
+                except Exception as e:
+
+                    print("Face detection failed:", e)
+
+                    continue
+
+                if boxes is None or len(boxes) == 0:
+
+                    print(f"No face detected in: {img_path}")
+
+                    continue
+
+                h, w, _ = img.shape
+
+                # ---------------------------------------------------
+                # PROCESS EACH FACE
+                # ---------------------------------------------------
+                for box in boxes:
+
+                    try:
+
+                        x1, y1, x2, y2 = map(int, box)
+
+                        x1 = max(0, x1)
+                        y1 = max(0, y1)
+
+                        x2 = min(w, x2)
+                        y2 = min(h, y2)
+
+                        face = img_rgb[y1:y2, x1:x2]
+
+                        if face.size == 0:
+
+                            print("Empty face crop")
+
+                            continue
+
+                        # ---------------------------------------------------
+                        # FACE PREPROCESS
+                        # ---------------------------------------------------
+                        face_tensor = preprocess_face(face, device)
+
+                        if face_tensor is None:
+
+                            continue
+
+                        # ---------------------------------------------------
+                        # EMBEDDING
+                        # ---------------------------------------------------
+                        with torch.no_grad():
+
+                            embedding = facenet(face_tensor)
+
+                        embedding = embedding.cpu().numpy()[0]
+
+                        all_embeddings.append(embedding)
+
+                        all_labels.append(person_folder)
+
+                        total_faces += 1
+
+                    except Exception as e:
+
+                        print("Face processing failed:", e)
+
+                        continue
+
+        # ---------------------------------------------------
+        # VALIDATION
+        # ---------------------------------------------------
+        if len(all_embeddings) == 0:
+
+            return jsonify({
+                "error": "No embeddings generated"
+            }), 400
+
+        # ---------------------------------------------------
+        # CONVERT TO NUMPY
+        # ---------------------------------------------------
+        all_embeddings = np.array(all_embeddings)
+
+        all_labels = np.array(all_labels)
+
+        # ---------------------------------------------------
+        # LABEL ENCODER
+        # ---------------------------------------------------
+        encoder = LabelEncoder()
+
+        labels_encoded = encoder.fit_transform(all_labels)
+
+        # ---------------------------------------------------
+        # MINIMUM IMAGE CHECK
+        # ---------------------------------------------------
+        unique, counts = np.unique(labels_encoded, return_counts=True)
+
+        for c in counts:
+
+            if c < 2:
+
+                return jsonify({
+                    "error": "Each student must have at least 2 images"
+                }), 400
+
+        # ---------------------------------------------------
+        # STANDARD SCALER
+        # ---------------------------------------------------
+        scaler = StandardScaler()
+
+        embeddings_scaled = scaler.fit_transform(all_embeddings)
+
+        # ---------------------------------------------------
+        # TRAIN TEST SPLIT
+        # ---------------------------------------------------
+        X_train, X_test, y_train, y_test = train_test_split(
+            embeddings_scaled,
+            labels_encoded,
+            test_size=0.2,
+            random_state=42,
+            stratify=labels_encoded
+        )
+
+        train_count = len(X_train)
+
+        test_count = len(X_test)
+
+        # ---------------------------------------------------
+        # PCA VISUALIZATION
+        # ---------------------------------------------------
+        pca = PCA(n_components=2)
+
+        X_train_pca = pca.fit_transform(X_train)
+
+        X_test_pca = pca.transform(X_test)
+
+        # ---------------------------------------------------
+        # TRAIN TEST DISTRIBUTION PLOT
+        # ---------------------------------------------------
+        plt.figure(figsize=(10, 6))
+
+        plt.scatter(
+            X_train_pca[:, 0],
+            X_train_pca[:, 1],
+            alpha=0.7,
+            label="Training Data"
+        )
+
+        plt.scatter(
+            X_test_pca[:, 0],
+            X_test_pca[:, 1],
+            alpha=0.7,
+            label="Testing Data"
+        )
+
+        plt.title("Training vs Testing Dataset")
+
+        plt.xlabel("PCA Component 1")
+
+        plt.ylabel("PCA Component 2")
+
+        plt.legend()
+
+        train_test_plot = f"{PLOTS_DIR}/train_test_distribution.png"
+
+        plt.savefig(train_test_plot)
+
+        plt.close()
+
+        # ---------------------------------------------------
+        # TRAIN SVM
+        # ---------------------------------------------------
+        model = SVC(
+            kernel='rbf',
+            C=10,
+            gamma='scale',
+            probability=True
+        )
+
+        model.fit(X_train, y_train)
+
+        # ---------------------------------------------------
+        # PREDICTIONS
+        # ---------------------------------------------------
+        y_pred_train = model.predict(X_train)
+
+        y_pred_test = model.predict(X_test)
+
+        # ---------------------------------------------------
+        # ACCURACY
+        # ---------------------------------------------------
+        train_accuracy = accuracy_score(
+            y_train,
+            y_pred_train
+        )
+
+        test_accuracy = accuracy_score(
+            y_test,
+            y_pred_test
+        )
+
+        # ---------------------------------------------------
+        # ACCURACY PLOT
+        # ---------------------------------------------------
+        plt.figure(figsize=(6, 5))
+
+        plt.bar(
+            ["Train Accuracy", "Test Accuracy"],
+            [train_accuracy, test_accuracy]
+        )
+
+        plt.ylim(0, 1)
+
+        plt.title("Model Accuracy")
+
+        accuracy_plot = f"{PLOTS_DIR}/accuracy_plot.png"
+
+        plt.savefig(accuracy_plot)
+
+        plt.close()
+
+        # ---------------------------------------------------
+        # CONFUSION MATRIX
+        # ---------------------------------------------------
+        cm = confusion_matrix(y_test, y_pred_test)
+
+        plt.figure(figsize=(14, 12))
+
+        disp = ConfusionMatrixDisplay(
+            confusion_matrix=cm,
+            display_labels=encoder.classes_
+        )
+
+        disp.plot(
+            xticks_rotation=90,
+            cmap="Blues"
+        )
+
+        plt.title("Confusion Matrix")
+
+        confusion_plot = f"{PLOTS_DIR}/confusion_matrix.png"
+
+        plt.savefig(confusion_plot)
+
+        plt.close()
+
+        # ---------------------------------------------------
+        # CONFIDENCE DISTRIBUTION
+        # ---------------------------------------------------
+        probabilities = model.predict_proba(X_test)
+
+        max_probs = np.max(probabilities, axis=1)
+
+        plt.figure(figsize=(8, 5))
+
+        plt.hist(max_probs, bins=20)
+
+        plt.title("Confidence Score Distribution")
+
+        plt.xlabel("Confidence")
+
+        plt.ylabel("Frequency")
+
+        confidence_plot = f"{PLOTS_DIR}/confidence_distribution.png"
+
+        plt.savefig(confidence_plot)
+
+        plt.close()
+
+        # ---------------------------------------------------
+        # EMBEDDING CLUSTERS
+        # ---------------------------------------------------
+        pca_full = PCA(n_components=2)
+
+        reduced_embeddings = pca_full.fit_transform(
+            embeddings_scaled
+        )
+
+        plt.figure(figsize=(14, 10))
+
+        for label in np.unique(labels_encoded):
+
+            idx = labels_encoded == label
+
+            plt.scatter(
+                reduced_embeddings[idx, 0],
+                reduced_embeddings[idx, 1],
+                label=encoder.inverse_transform([label])[0]
+            )
+
+        plt.title("Embedding Clusters")
+
+        plt.xlabel("PCA Component 1")
+
+        plt.ylabel("PCA Component 2")
+
+        plt.legend(fontsize=6)
+
+        cluster_plot = f"{PLOTS_DIR}/embedding_clusters.png"
+
+        plt.savefig(cluster_plot)
+
+        plt.close()
+
+        # ---------------------------------------------------
+        # CLASSIFICATION REPORT
+        # ---------------------------------------------------
+        report = classification_report(
+            y_test,
+            y_pred_test,
+            target_names=encoder.classes_,
+            output_dict=True
+        )
+
+        # ---------------------------------------------------
+        # PER CLASS METRICS
+        # ---------------------------------------------------
+        precision, recall, f1, support = precision_recall_fscore_support(
+            y_test,
+            y_pred_test
+        )
+
+        class_metrics = []
+
+        for i, label in enumerate(encoder.classes_):
+
+            class_metrics.append({
+                "student": label,
+                "precision": float(precision[i]),
+                "recall": float(recall[i]),
+                "f1_score": float(f1[i]),
+                "support": int(support[i])
+            })
+
+        # ---------------------------------------------------
+        # SAVE MODEL
+        # ---------------------------------------------------
+        model_path = f"{MODEL_DIR}/face_recognition_model.pkl"
+
+        with open(model_path, "wb") as f:
+
+            pickle.dump({
+                "svm": model,
+                "scaler": scaler,
+                "encoder": encoder
+            }, f)
+
+        # ---------------------------------------------------
+        # SAVE CSV
+        # ---------------------------------------------------
+        metrics_df = pd.DataFrame(class_metrics)
+
+        metrics_csv_path = f"{PLOTS_DIR}/class_metrics.csv"
+
+        metrics_df.to_csv(metrics_csv_path, index=False)
+
+        # ---------------------------------------------------
+        # RESPONSE
+        # ---------------------------------------------------
+        return jsonify({
+
+            "message": "Training and analysis completed",
+
+            "total_faces_used": total_faces,
+
+            "train_samples": train_count,
+
+            "test_samples": test_count,
+
+            "train_accuracy": float(train_accuracy),
+
+            "test_accuracy": float(test_accuracy),
+
+            "classification_report": report,
+
+            "plots": {
+
+                "train_test_distribution": train_test_plot,
+
+                "accuracy_plot": accuracy_plot,
+
+                "confusion_matrix": confusion_plot,
+
+                "confidence_distribution": confidence_plot,
+
+                "embedding_clusters": cluster_plot,
+
+                "class_metrics_csv": metrics_csv_path
+            },
+
+            "per_class_metrics": class_metrics
+        })
+
+    except Exception as e:
+
+        print("Training failed:", e)
+
+        return jsonify({
+            "error": str(e)
+        }), 500
 
 # ---------------------------------------------------
 # RUN

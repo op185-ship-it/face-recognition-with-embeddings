@@ -17,3 +17,17 @@ facenet-pytorch
 scikit-learn
 
 joblib
+
+
+matplotlib
+pandas
+scikit-learn
+numpy
+opencv-python
+facenet-pytorch
+torch
+torchvision
+Pillow
+flask
+flask-cors
+requests
